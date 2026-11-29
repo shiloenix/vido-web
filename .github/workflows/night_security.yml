@@ -1,0 +1,120 @@
+name: Night security agent
+
+on:
+  schedule:
+    - cron: "0 23 * * *" # 23h UTC = 2h du matin à Madagascar (UTC+3)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  security-events: write # requis par l'action CodeQL
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Utilise la variable INSTALL_CMD du dépôt (sinon: npm ci)
+      - name: Installer l'app
+        env:
+          INSTALL_CMD: ${{ vars.INSTALL_CMD || 'npm ci' }}
+        run: eval "$INSTALL_CMD"
+
+      # ---- Scanner 1: CodeQL (gratuit sur dépôt public; privé: GitHub Code Security) ----
+      # continue-on-error: si CodeQL n'est pas disponible, la nuit continue avec Semgrep.
+      - name: CodeQL init
+        continue-on-error: true
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          queries: security-extended
+
+      - name: CodeQL analyse (SARIF local, sans envoi)
+        continue-on-error: true
+        uses: github/codeql-action/analyze@v3
+        with:
+          output: ${{ github.workspace }}/scanner-results/codeql
+          upload: never
+
+      # ---- Scanner 2: Semgrep ----
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Semgrep
+        run: |
+          pip install semgrep
+          mkdir -p scanner-results
+          semgrep scan \
+            --config p/security-audit --config p/owasp-top-ten --config p/secrets \
+            --config p/javascript --config p/typescript \
+            --exclude node_modules --exclude dist --exclude build --exclude agent \
+            --exclude scanner-results --exclude security-reports \
+            --json --output scanner-results/semgrep.json || true
+
+      # ---- L'agent ----
+      - name: Installer l'agent
+        run: npm install
+        working-directory: agent
+
+      - name: Config git
+        run: |
+          git config user.name "security-agent"
+          git config user.email "security-agent@users.noreply.github.com"
+
+      - name: Lancer l'agent
+        run: npx tsx security-agent.ts
+        working-directory: agent
+        env:
+          # LLM: use a HOSTED provider here (gemini, openrouter, groq or custom). Ollama cannot run on GitHub's servers.
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'gemini' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_RPM: ${{ vars.LLM_RPM }}
+          MAX_REQUESTS: ${{ vars.MAX_REQUESTS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          TARGET_DIR: ${{ github.workspace }}
+          # Variables du dépôt (Settings > Secrets and variables > Actions > Variables)
+          INSTALL_CMD: ${{ vars.INSTALL_CMD }}
+          DEP_DIRS: ${{ vars.DEP_DIRS }}
+          SCAN_DIRS: ${{ vars.SCAN_DIRS }}
+          VERIFY_CMDS: ${{ vars.VERIFY_CMDS }}
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          MAX_FIXES: ${{ vars.MAX_FIXES }}
+          SKIP_LLM_SCAN: ${{ vars.SKIP_LLM_SCAN }}
+          PUSH: ${{ vars.DRY_RUN == '1' && '0' || '1' }}
+
+      # Avec github.token, les PR ne déclenchent pas tes autres workflows.
+      # Pour que les checks tournent dessus, crée un secret PR_TOKEN (PAT) et remplace par: ${{ secrets.PR_TOKEN }}
+      - name: Ouvrir une pull request par branche
+        if: ${{ vars.DRY_RUN != '1' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DATE=$(date -u +%F)
+          for b in $(git for-each-ref --format='%(refname:short)' "refs/heads/security/${DATE}-*"); do
+            gh pr create --head "$b" --base "${{ github.event.repository.default_branch }}" \
+              --title "🔒 $b" \
+              --body "Correctif automatique. Relis le diff avant de fusionner." || true
+          done
+
+      - name: Sauvegarder les rapports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: |
+            security-reports
+            scanner-results
